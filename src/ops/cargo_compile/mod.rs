@@ -61,6 +61,7 @@ use crate::workspace::profiles::Profiles;
 use crate::workspace::{PackageId, PackageSet, SourceId, TargetKind, Workspace};
 
 mod compile_filter;
+use cargo_util::paths;
 use cargo_util_terminal::report::{Group, Level, Origin};
 pub use compile_filter::{CompileFilter, FilterRule, LibRule};
 
@@ -317,6 +318,16 @@ pub fn create_bcx<'a, 'gctx>(
         logger.log(LogMessage::ResolutionStarted { elapsed });
     }
 
+    let workspace_manifest = paths::normalize_path(ws.root_manifest());
+    let target_dir = paths::normalize_path(ws.target_dir().as_path_unlocked());
+    let build_dir = paths::normalize_path(ws.build_dir().as_path_unlocked());
+    gctx.deferred_global_last_use()?.mark_workspace_build_used(
+        &workspace_manifest,
+        &target_dir,
+        &build_dir,
+    );
+
+    // Resolution saves deferred usage while holding the package cache lock.
     let resolve = ops::resolve_ws_with_opts(
         ws,
         &mut target_data,
