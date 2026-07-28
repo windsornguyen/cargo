@@ -108,6 +108,54 @@ fn months_ago_unix(n: u64) -> String {
     days_ago_unix(n * 30)
 }
 
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct WorkspaceBuildRow {
+    workspace_manifest: PathBuf,
+    target_dir: PathBuf,
+    build_dir: PathBuf,
+    timestamp: u64,
+}
+
+fn workspace_build_rows() -> Vec<WorkspaceBuildRow> {
+    let gctx = GlobalContextBuilder::new().build();
+    let _lock = gctx
+        .acquire_package_cache_lock(CacheLockMode::MutateExclusive)
+        .unwrap();
+    let db_path = GlobalCacheTracker::db_path(&gctx).into_path_unlocked();
+    drop(GlobalCacheTracker::new(&gctx).unwrap());
+
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT workspace_manifest, target_dir, build_dir, timestamp
+             FROM workspace_build",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, u64>(3)?,
+            ))
+        })
+        .unwrap();
+    let mut rows = rows
+        .map(|row| {
+            let (workspace_manifest, target_dir, build_dir, timestamp) = row.unwrap();
+            WorkspaceBuildRow {
+                workspace_manifest: gix::path::try_from_bstring(workspace_manifest).unwrap(),
+                target_dir: gix::path::try_from_bstring(target_dir).unwrap(),
+                build_dir: gix::path::try_from_bstring(build_dir).unwrap(),
+                timestamp,
+            }
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
 /// Populates last-use database and the cache files.
 ///
 /// This makes it easier to more accurately specify exact sizes. Creating
@@ -2126,4 +2174,86 @@ fn resilient_to_unexpected_files() {
 
 "#]])
         .run();
+}
+
+#[cargo_test]
+fn tracks_workspace_build_directories() {
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.0.1"))
+        .file("src/lib.rs", "")
+        .build();
+    let first_timestamp = days_ago_unix(4);
+    let second_timestamp = days_ago_unix(1);
+
+    p.cargo("build")
+        .env("__CARGO_TEST_LAST_USE_NOW", &first_timestamp)
+        .run();
+    p.cargo("build")
+        .env("__CARGO_TEST_LAST_USE_NOW", &second_timestamp)
+        .run();
+
+    assert_eq!(
+        workspace_build_rows(),
+        [WorkspaceBuildRow {
+            workspace_manifest: p.root().join("Cargo.toml"),
+            target_dir: p.root().join("target"),
+            build_dir: p.root().join("target"),
+            timestamp: second_timestamp.parse().unwrap(),
+        }]
+    );
+}
+
+#[cargo_test]
+fn tracks_shared_and_independent_build_directories() {
+    let foo = project()
+        .at("foo")
+        .file("Cargo.toml", &basic_manifest("foo", "0.0.1"))
+        .file("src/lib.rs", "")
+        .build();
+    let bar = project()
+        .at("bar")
+        .file("Cargo.toml", &basic_manifest("bar", "0.0.1"))
+        .file("src/lib.rs", "")
+        .build();
+    let root = foo.root().parent().unwrap().to_owned();
+    let target_dir = root.join("shared-target");
+    let foo_build_dir = root.join("foo-build");
+    let bar_build_dir = root.join("bar-build");
+
+    foo.cargo("build")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", &foo_build_dir)
+        .run();
+    bar.cargo("build")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", &bar_build_dir)
+        .run();
+
+    let rows = workspace_build_rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].target_dir, target_dir);
+    assert_eq!(rows[1].target_dir, target_dir);
+    assert_eq!(
+        [rows[0].build_dir.clone(), rows[1].build_dir.clone()],
+        [bar_build_dir, foo_build_dir]
+    );
+}
+
+#[cargo_test(nightly, reason = "-Zscript is unstable")]
+fn tracks_cargo_script_build_directories() {
+    let p = project().file("script.rs", "fn main() {}").build();
+
+    p.cargo("-Zscript script.rs")
+        .masquerade_as_nightly_cargo(&["script"])
+        .run();
+
+    let rows = workspace_build_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].workspace_manifest, p.root().join("script.rs"));
+    assert_eq!(rows[0].target_dir, rows[0].build_dir.join("target"));
+    assert!(
+        rows[0]
+            .build_dir
+            .starts_with(paths::cargo_home().join("build"))
+    );
 }

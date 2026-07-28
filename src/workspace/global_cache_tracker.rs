@@ -125,6 +125,7 @@ use crate::{CargoResult, GlobalContext};
 use anyhow::{Context as _, bail};
 use cargo_util::paths;
 use cargo_util_terminal::Verbosity;
+use gix::bstr::ByteSlice;
 use rusqlite::{Connection, ErrorCode, params};
 use std::collections::hash_map;
 use std::path::{Path, PathBuf};
@@ -208,6 +209,14 @@ pub struct GitCheckout {
     /// This can be None when the size is unknown. See [`RegistrySrc::size`]
     /// for an explanation.
     pub size: Option<u64>,
+}
+
+/// A build output configuration associated with a workspace.
+#[derive(Debug, Hash, Eq, PartialEq)]
+struct WorkspaceBuild {
+    workspace_manifest: PathBuf,
+    target_dir: PathBuf,
+    build_dir: PathBuf,
 }
 
 /// Filesystem paths in the global cache.
@@ -304,6 +313,18 @@ fn migrations() -> Vec<Migration> {
             )?;
             Ok(())
         }),
+        // Build output directories associated with workspaces. A workspace can
+        // use multiple output directory configurations, and output directories
+        // can be shared by multiple workspaces.
+        basic_migration(
+            "CREATE TABLE workspace_build (
+                workspace_manifest BLOB NOT NULL,
+                target_dir BLOB NOT NULL,
+                build_dir BLOB NOT NULL,
+                timestamp INTEGER NOT NULL,
+                PRIMARY KEY (workspace_manifest, target_dir, build_dir)
+             )",
+        ),
     ]
 }
 
@@ -1443,6 +1464,8 @@ pub struct DeferredGlobalLastUse {
     git_db_timestamps: HashMap<GitDb, Timestamp>,
     /// New git checkout entries to insert.
     git_checkout_timestamps: HashMap<GitCheckout, Timestamp>,
+    /// New workspace build entries to insert.
+    workspace_build_timestamps: HashMap<WorkspaceBuild, Timestamp>,
     /// This is used so that a warning about failing to update the database is
     /// only displayed once.
     save_err_has_warned: bool,
@@ -1461,6 +1484,7 @@ impl DeferredGlobalLastUse {
             registry_src_timestamps: HashMap::default(),
             git_db_timestamps: HashMap::default(),
             git_checkout_timestamps: HashMap::default(),
+            workspace_build_timestamps: HashMap::default(),
             save_err_has_warned: false,
             now: now(),
         }
@@ -1472,6 +1496,7 @@ impl DeferredGlobalLastUse {
             && self.registry_src_timestamps.is_empty()
             && self.git_db_timestamps.is_empty()
             && self.git_checkout_timestamps.is_empty()
+            && self.workspace_build_timestamps.is_empty()
     }
 
     fn clear(&mut self) {
@@ -1480,6 +1505,7 @@ impl DeferredGlobalLastUse {
         self.registry_src_timestamps.clear();
         self.git_db_timestamps.clear();
         self.git_checkout_timestamps.clear();
+        self.workspace_build_timestamps.clear();
     }
 
     /// Indicates the given [`RegistryIndex`] has been used right now.
@@ -1506,6 +1532,23 @@ impl DeferredGlobalLastUse {
     /// Also implicitly marks the git db used, too.
     pub fn mark_git_checkout_used(&mut self, git_checkout: GitCheckout) {
         self.mark_git_checkout_used_stamp(git_checkout, None);
+    }
+
+    /// Indicates the given workspace build configuration has been used now.
+    pub fn mark_workspace_build_used(
+        &mut self,
+        workspace_manifest: &Path,
+        target_dir: &Path,
+        build_dir: &Path,
+    ) {
+        self.workspace_build_timestamps.insert(
+            WorkspaceBuild {
+                workspace_manifest: workspace_manifest.to_owned(),
+                target_dir: target_dir.to_owned(),
+                build_dir: build_dir.to_owned(),
+            },
+            self.now,
+        );
     }
 
     /// Indicates the given [`RegistryIndex`] has been used with the given
@@ -1588,6 +1631,7 @@ impl DeferredGlobalLastUse {
         self.insert_registry_crate_from_cache(&tx)?;
         self.insert_registry_src_from_cache(&tx)?;
         self.insert_git_checkout_from_cache(&tx)?;
+        self.insert_workspace_build_from_cache(&tx)?;
         tx.commit()?;
         trace!(target: "gc", "last-use save complete");
         Ok(())
@@ -1723,6 +1767,37 @@ impl DeferredGlobalLastUse {
             ])?;
         }
 
+        Ok(())
+    }
+
+    /// Flushes all of the `workspace_build_timestamps` to the database.
+    fn insert_workspace_build_from_cache(&mut self, conn: &Connection) -> CargoResult<()> {
+        let workspace_build_timestamps = std::mem::take(&mut self.workspace_build_timestamps);
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO workspace_build (
+                workspace_manifest,
+                target_dir,
+                build_dir,
+                timestamp
+             )
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT DO UPDATE SET timestamp=excluded.timestamp
+                WHERE timestamp < ?5",
+        )?;
+        for (workspace_build, timestamp) in workspace_build_timestamps {
+            trace!(target: "gc", "insert workspace build {workspace_build:?} {timestamp}");
+            let workspace_manifest =
+                gix::path::try_into_bstr(workspace_build.workspace_manifest.as_path())?;
+            let target_dir = gix::path::try_into_bstr(workspace_build.target_dir.as_path())?;
+            let build_dir = gix::path::try_into_bstr(workspace_build.build_dir.as_path())?;
+            stmt.execute(params![
+                workspace_manifest.as_ref().as_bytes(),
+                target_dir.as_ref().as_bytes(),
+                build_dir.as_ref().as_bytes(),
+                timestamp,
+                timestamp - UPDATE_RESOLUTION,
+            ])?;
+        }
         Ok(())
     }
 
